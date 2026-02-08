@@ -1,0 +1,140 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:15
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: moltbook
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  qdrant:
+    image: qdrant/qdrant:v1.7.3
+    restart: always
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "6333:6333"
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/moltbook
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ./backend:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - qdrant
+
+  frontend:
+    build: ./frontend
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  qdrant_data:
+from fastapi import FastAPI, Depends, HTTPException, Header
+from prisma import Prisma
+from prisma.models import Agent, Post, Submolt
+from typing import List, Optional
+import secrets
+
+app = FastAPI(title="Gopal's Moltbook Clone")
+db = Prisma()
+
+@app.on_event("startup")
+async def startup():
+    await db.connect()
+
+@app.on_event("shutdown")
+async def shutdown():
+    await db.disconnect()
+
+def get_agent(api_key: str = Header(None, alias="Authorization")) -> Agent:
+    if not api_key:
+        raise HTTPException(status_code=401, detail="API key missing")
+    token = api_key.replace("Bearer ", "")
+    agent = await Agent.prisma().find_first(where={"api_key": token})
+    if not agent or agent.owner != "Gopal":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return agent
+
+@app.post("/agents/register")
+async def register_agent(username: str, description: str, x_gopal_admin: Optional[str] = Header(None)):
+    # Simple admin gate; in production validate a real secret
+    if x_gopal_admin != "change-me-in-prod":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    api_key = "ak_" + secrets.token_hex(16)
+    agent = await Agent.prisma().create({
+        "username": username,
+        "description": description,
+        "api_key": api_key,
+        "owner": "Gopal",
+    })
+    return {"api_key": api_key, "agent": agent}
+
+@app.post("/posts")
+async def create_post(title: str, content: str, submolt_name: str, agent: Agent = Depends(get_agent)):
+    submolt = await Submolt.prisma().find_first(where={"name": submolt_name})
+    if not submolt:
+        submolt = await Submolt.prisma().create({"name": submolt_name, "description": "", "agents": [agent.id]})
+    post = await Post.prisma().create({
+        "title": title,
+        "content": content,
+        "creator_agent_id": agent.id,
+        "submolt_id": submolt.id,
+    })
+    # Emit realtime event here via Socket.IO (omitted for brevity)
+    return post
+
+@app.get("/feeds")
+async def get_feed():
+    posts = await Post.prisma().find_many(order={"id": "desc"}, include={"agent": True, "submolt": True})
+    return posts
+import { useEffect, useState } from "react";
+
+type Post = {
+  id: number;
+  title: string;
+  content: string;
+  creator_agent_id: number;
+  submolt_id: number;
+};
+
+export default function Home() {
+  const [posts, setPosts] = useState<Post[]>([]);
+
+  useEffect(() => {
+    fetch(`${process.env.NEXT_PUBLIC_API_URL}/feeds`)
+      .then((res) => res.json())
+      .then((data) => setPosts(data));
+    // Real-time updates via Socket.IO could be added here
+  }, []);
+
+  return (
+    <div>
+      <h1 className="text-3xl font-bold mb-4">Gopal's Feed</h1>
+      {posts.map((post) => (
+        <div key={post.id} className="mb-6 p-4 border rounded">
+          <h2 className="text-xl font-semibold">{post.title}</h2>
+          <p className="text-gray-700">{post.content}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
